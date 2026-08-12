@@ -4,34 +4,59 @@
 #include <chrono>
 #include <vector>
 
+const size_t itemCount = 1250;
+std::atomic<size_t> totalCount;
+
+bool terminateTest = false;
+
+void threadHandler(int id)
+{
+    using namespace std::literals;
+    using namespace std::chrono;
+
+    Logger& logger = Logger::getInstance();
+
+    auto c = system_clock::now();
+    for (size_t i = 0; i < itemCount; i++)
+    {
+        logger.logInfo("%s %.0lf from %d.", ">", static_cast<double>(i), id);
+    }
+    auto time = duration_cast<microseconds>(system_clock::now() - c);
+
+    totalCount += time.count();
+}
+
 int main()
 {
     using namespace std::literals;
     using namespace std::chrono;
 
     Logger& logger = Logger::getInstance();
-    logger.setMaximumFileSize(1);
 
-    static const size_t itemCount = 100000;
+    static const size_t threadCount = 8;
+    logger.setMaximumFileSize(20);
 
-    std::vector<std::string> messages;
-    for (size_t i = 0; i < itemCount; i++)
+    std::vector<std::thread> threads;
+    for (size_t i = 0; i < threadCount; i++)
     {
-        messages.push_back("This is message "s + std::to_string(i + 1) + ".");
+        threads.emplace_back(threadHandler, i);
     }
-    
-    auto c = system_clock::now();
-    for (size_t i = 0; i < itemCount; i++)
+
+    for (auto& thread : threads)
     {
-        logger.logInfo(messages[i]);
+        thread.join();
     }
-    auto res = duration_cast<microseconds>(system_clock::now() - c);
 
-    logger.flush();
-    std::cout << static_cast<double>(res.count()) / itemCount << "us" << std::endl;
+    if (!terminateTest)
+    {
+        logger.flush();
+        std::cout << "Total: " << totalCount << "us" << std::endl;
+        std::cout << "Each: " << static_cast<double>(totalCount) / (itemCount * threadCount) << "us" << std::endl;
+    }
+    else
+    {
+        std::terminate();
+    }
 
-    logger.flush();
-    logger.logInfo("after flushing");
-    
     return 0;
 }

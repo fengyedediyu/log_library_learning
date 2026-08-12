@@ -5,12 +5,13 @@
 #include <exception>
 #include <fstream>
 #include <filesystem>
+#include <stdarg.h>
 
 const std::vector<std::string> Logger::levelToString = { "DEBUG", "INFO", "WARN", "ERROR" };
 
 Logger::Logger() : logThread([this]() { logMessageAsync(); })
 {
-    logFout.open(path, std::ios::app);
+    
 }
 
 Logger& Logger::getInstance()
@@ -31,38 +32,18 @@ void Logger::setMaximumFileSize(size_t size)
 
 void Logger::setLogPath(const std::string& path)
 {
+    std::lock_guard<std::mutex> lock(pathMtx);
     this->path = path;
-
     modifyPath = true;
-}
-
-void Logger::logDebug(const std::string &message)
-{
-    logMessage(message, LogLevel::debug);
-}
-
-void Logger::logInfo(const std::string &message)
-{
-    logMessage(message, LogLevel::info);
-}
-
-void Logger::logWarning(const std::string &message)
-{
-    logMessage(message, LogLevel::warning);
-}
-
-void Logger::logError(const std::string &message)
-{
-    logMessage(message, LogLevel::error);
 }
 
 void Logger::flush()
 {
     std::unique_lock<std::mutex> lock(flushMtx);
 
-    logCv.notify_all();
-
     flushing = true;
+
+    logCv.notify_all();
 
     flushCv.wait(lock, [this]()
     {
@@ -79,8 +60,6 @@ Logger::~Logger()
             stop = true;
         }
 
-        //flush();
-
         logCv.notify_all();
         logThread.join();
 
@@ -96,17 +75,6 @@ Logger::~Logger()
     }
 }
 
-void Logger::logMessage(const std::string &message, LogLevel level)
-{
-    {
-        std::lock_guard<std::mutex> lock(logMtx);
-
-        messages.emplace(message, level);
-    }
-
-    logCv.notify_one();
-}
-
 void Logger::logMessageAsync()
 {
     using namespace std::chrono;
@@ -114,81 +82,123 @@ void Logger::logMessageAsync()
 
     namespace fs = std::filesystem;
 
-    static const size_t defaultFlushCount = 30;
+    static const size_t defaultFlushCount = 10;
 
-    while (true)
+    std::string path;
+    size_t flushCount = 0; //This variable is used to periodically flush the buffer, preventing excessive log loss if the process exits unexpectedly.
+
+    try
     {
-        std::queue<LogMessage> q;
+        while (true)
         {
-            std::unique_lock<std::mutex> lock(logMtx);
-
-            logCv.wait(lock, [this]()
+            std::queue<LogMessage> q;
             {
-                return !messages.empty() || stop || flushing;
-            });
+                std::unique_lock<std::mutex> lock(logMtx);
 
-            if (stop && messages.empty()) return;
+                logCv.wait(lock, [this]()
+                {
+                    return !messages.empty() || stop || flushing;
+                });
 
-            q.swap(messages);
-        }
+                if (stop && messages.empty()) 
+                {
+                    flushing = false;
+                    flushCv.notify_one();
+                    return;
+                }
 
-        if (modifyPath)
-        {
-            modifyPath = false;
-            logFout.close();
-            logFout.open(path, std::ios::app);
-        }
-        if (!logFout.is_open())
-        {
-            throw std::runtime_error("cannot open "s.append(path));
-            return;
-        }
-
-        size_t flushCount = 0;
-        while (!q.empty())
-        {
-            std::string message = q.front().message;
-            size_t level = static_cast<size_t>(q.front().level);
-            q.pop();
-
-            //Do not log below the logLevel.
-            if (level < logLevel)
-            {
-                continue;
+                q.swap(messages);
             }
 
-            const auto time = system_clock::now();
-            const auto c_time = system_clock::to_time_t(time); // C-style time, accurate to the second.
-            const auto duration = duration_cast<milliseconds>(time.time_since_epoch()).count() % 1000; //Compute the fractional part of the time via time_since_epoch. 
-
-            //formatted output
-            std::cout << std::put_time(localtime(&c_time), "%F %T") << '.' << std::setfill('0') << std::setw(3) << duration << std::setfill(' ') << ' ' << levelToString[level] << ' ' << message << '\n';
-            logFout << std::put_time(localtime(&c_time), "%F %T") << '.' << std::setfill('0') << std::setw(3) << duration << std::setfill(' ') << ' ' << levelToString[level] << ' ' << message << '\n';
-        
-            flushCount++;
-            if (flushCount >= defaultFlushCount)
             {
-                std::cout << std::flush;
-                logFout << std::flush;
-                if (fs::file_size(fs::path(path)) >= fileSize * 1024)
+                std::lock_guard<std::mutex> lock(pathMtx);
+                if (modifyPath)
                 {
                     logFout.close();
-                    rollFiles();
-                    logFout.open(path, std::ios::app);
+                    logFout.open(this->path, std::ios::app);
+                    modifyPath = false;
+                    fileNumber = 0;
+                    path = this->path;
                 }
             }
-        }
+            if (!logFout.is_open())
+            {
+                throw std::runtime_error("cannot find "s.append(path));
+                break;
+            }
+            
+            while (!q.empty())
+            {
+                std::string message = q.front().message;
+                size_t level = static_cast<size_t>(q.front().level);
+                q.pop();
 
-        {
-            std::lock_guard<std::mutex> lock(flushMtx);
+                //Do not log below the logLevel.
+                if (level < logLevel)
+                {
+                    continue;
+                }
+
+                const auto time = system_clock::now();
+                const auto c_time = system_clock::to_time_t(time); // C-style time, accurate to the second.
+                const auto duration = duration_cast<milliseconds>(time.time_since_epoch()).count() % 1000; //Compute the fractional part of the time via time_since_epoch. 
+
+                //formatted output
+                std::cout << std::put_time(localtime(&c_time), "%F %T") << '.' << std::setfill('0') << std::setw(3) << duration << std::setfill(' ') << ' ' << levelToString[level] << ' ' << message << '\n';
+                logFout << std::put_time(localtime(&c_time), "%F %T") << '.' << std::setfill('0') << std::setw(3) << duration << std::setfill(' ') << ' ' << levelToString[level] << ' ' << message << '\n';
+            
+                flushCount++;
+                if (flushCount >= defaultFlushCount || q.empty())
+                {
+                    {
+                        std::lock_guard<std::mutex> lock(pathMtx);
+                        if (modifyPath)
+                        {
+                            logFout.close();
+                            logFout.open(this->path, std::ios::app);
+                            modifyPath = false;
+                            fileNumber = 0;
+                        }
+
+                        path = this->path;
+                    }
+                    if (!logFout.is_open())
+                    {
+                        throw std::runtime_error("cannot find "s.append(path));
+                        break;
+                    }
+
+                    std::cout << std::flush;
+                    logFout << std::flush;
+                    if (fs::file_size(fs::path(path)) >= fileSize * 1024)
+                    {
+                        logFout.close();
+                        rollFiles(path);
+                        logFout.open(path, std::ios::app);
+                    }
+                    flushCount = 0;
+                }
+            }
+
             flushing = false;
+            flushCv.notify_one();
         }
-
+    }
+    catch (const std::exception& e)
+    {
+        flushing = false;
         flushCv.notify_one();
+        std::cerr << "some error occurred on Logger::logMessageAsync(), info: " << e.what() << std::endl;
+    }
+    catch (...)
+    {
+        flushing = false;
+        flushCv.notify_one();
+        std::cerr << "unknown error occurred on Logger::logMessageAsync()" << std::endl;
     }
 }
 
-void Logger::rollFiles()
+void Logger::rollFiles(const std::string& path)
 {
     using namespace std::literals;
     namespace fs = std::filesystem;
@@ -202,8 +212,9 @@ void Logger::rollFiles()
     if (fileNumber == maxFileNumber)
     {
         std::string deleteFile = filename + "."s + std::to_string(maxFileNumber) + suffix;
-        fs::remove(fs::path(deleteFile));
+        
         fileNumber--;
+        fs::remove(fs::path(deleteFile));
     }
 
     std::vector<std::string> files;

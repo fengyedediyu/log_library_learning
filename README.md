@@ -38,7 +38,7 @@ LogLibrary/
 │   └── logger.h         # Logger 类声明 + 模板方法实现
 ├── src/
 │   ├── logger.cpp       # 核心实现：后台线程、队列、滚动、刷新
-│   └── test.cpp         # 8 线程 × 12.5 万条日志的压测示例
+│   └── test.cpp         # 8 线程 × 1250 条日志的压测示例
 └── LICENSE
 ```
 

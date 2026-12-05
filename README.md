@@ -46,7 +46,7 @@ LogLibrary/
 
 ```bash
 git clone https://github.com/fengyedediyu/log_library_learning.git
-cd LogLibrary
+cd log_library_learning
 
 mkdir build && cd build
 cmake ..
